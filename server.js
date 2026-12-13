@@ -1,4 +1,3 @@
-```js
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -7,6 +6,21 @@ import crypto from 'node:crypto';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+
+// ==========================================
+// GLOBAL REQUEST LOGGER
+// ==========================================
+
+app.use((req, res, next) => {
+  console.log(`[REQUEST] ${new Date().toISOString()} | ${req.method} | ${req.originalUrl}`);
+
+  res.on('finish', () => {
+    console.log(`[RESPONSE] ${req.method} ${req.originalUrl} | Status: ${res.statusCode}`);
+  });
+
+  next();
+});
+
 const OTP_TTL_MS = 60_000;
 const RESEND_COOLDOWN_MS = 60_000;
 const RESET_SESSION_TTL_MS = 10 * 60_000;
@@ -154,7 +168,8 @@ async function readBearerIdentity(req, res) {
     const decoded = await auth.verifyIdToken(match[1]);
     const user = await auth.getUser(decoded.uid);
     return { uid: decoded.uid, authUser: user, decoded };
-  } catch {
+  } catch (error) {
+    console.error('❌ AUTHENTICATION ERROR:', error.message);
     res.status(401).json({ ok: false, message: 'Login session expired. Please login again.' });
     return null;
   }
@@ -975,9 +990,16 @@ app.get('/api/payments/dollar-rate', async (req, res) => {
 });
 
 app.post('/api/payments/deposits', async (req, res) => {
+  console.log('🔥 DEPOSIT REQUEST RECEIVED');
+
   try {
     const identity = await readBearerIdentity(req, res);
-    if (!identity) return;
+    if (!identity) {
+      console.log('❌ DEPOSIT AUTHENTICATION FAILED');
+      return;
+    }
+
+    console.log('✅ DEPOSIT USER VERIFIED:', identity.uid);
 
     const amountBdt = Number(req.body?.amountBdt);
     const method = String(req.body?.method || '').trim().toLowerCase();
@@ -1090,6 +1112,7 @@ app.post('/api/payments/deposits', async (req, res) => {
         method
       }
     });
+
   } catch (error) {
     if (error.code === 'DUPLICATE_DEPOSIT') {
       return res.status(409).json({ ok: false, message: error.message });
