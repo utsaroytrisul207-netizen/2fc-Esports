@@ -52,7 +52,8 @@ app.use((req, res, next) => {
   next();
 });
 
-if (!admin.apps.length) {
+// OLD Firebase project: keep this app for User Website, Firestore, payments and OTP.
+const oldFirebaseApp = admin.apps.find(app => app.name === '[DEFAULT]') || (() => {
   const raw = required('FIREBASE_SERVICE_ACCOUNT_JSON');
   let serviceAccount;
   try {
@@ -60,11 +61,30 @@ if (!admin.apps.length) {
   } catch {
     throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.');
   }
-  admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-}
+  return admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+})();
 
-const db = admin.firestore();
-const auth = admin.auth();
+const db = admin.firestore(oldFirebaseApp);
+const auth = admin.auth(oldFirebaseApp);
+
+// NEW Firebase project: Admin Panel Authentication only.
+// Admin approval documents remain in the OLD project's Firestore database above.
+const adminAuthApp = admin.apps.find(app => app.name === '2fc-admin-auth') || (() => {
+  const raw = required('ADMIN_FIREBASE_SERVICE_ACCOUNT_JSON');
+  let serviceAccount;
+  try {
+    serviceAccount = JSON.parse(raw);
+  } catch {
+    throw new Error('ADMIN_FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.');
+  }
+  if (serviceAccount.project_id !== 'fc-admin-fe667') {
+    throw new Error('ADMIN_FIREBASE_SERVICE_ACCOUNT_JSON must belong to project fc-admin-fe667.');
+  }
+  return admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount)
+  }, '2fc-admin-auth');
+})();
+const adminAuth = admin.auth(adminAuthApp);
 const resendApiKey = required('RESEND_API_KEY');
 const resendFrom = required('RESEND_FROM');
 
@@ -128,7 +148,7 @@ async function sendOtpEmail(email, otp) {
     subject: '2FC E-SPORTS — Password Reset OTP',
     text: `Your 2FC E-SPORTS password reset OTP is ${otp}.
 
-This OTP is valid for 60 seconds. After 5 wrong attempts, the OTP becomes invalid.
+    This OTP is valid for 60 seconds. After 5 wrong attempts, the OTP becomes invalid.
 
 If you did not request this, ignore this email.`,
     html: `<div style="font-family:Arial,sans-serif;line-height:1.5"><h2>2FC E-SPORTS — Password Reset</h2><p>Your 6-digit OTP is:</p><div style="font-size:32px;font-weight:800;letter-spacing:8px">${otp}</div><p>This OTP is valid for <b>60 seconds</b>.</p><p>After 5 wrong attempts, the current OTP becomes invalid.</p><p>If you did not request a password reset, ignore this email.</p></div>`
@@ -208,7 +228,7 @@ async function getAccountContext(uid, authUser) {
 // ADMIN SESSION VERIFICATION
 // ==========================================
 
-const ADMIN_OWNER_UID = process.env.ADMIN_OWNER_UID || 'CyALtzAjM6O4DMn98lOXvX3alQs1';
+const ADMIN_OWNER_UID = required('ADMIN_OWNER_UID');
 
 app.get('/api/admin/session', async (req, res) => {
   try {
@@ -225,7 +245,7 @@ app.get('/api/admin/session', async (req, res) => {
     let decoded;
 
     try {
-      decoded = await auth.verifyIdToken(match[1], true);
+      decoded = await adminAuth.verifyIdToken(match[1], true);
     } catch {
       return res.status(401).json({
         ok: false,
@@ -233,7 +253,7 @@ app.get('/api/admin/session', async (req, res) => {
       });
     }
 
-    const user = await auth.getUser(decoded.uid);
+    const user = await adminAuth.getUser(decoded.uid);
 
     if (decoded.uid === ADMIN_OWNER_UID) {
       return res.json({
@@ -278,7 +298,7 @@ app.get('/api/admin/session', async (req, res) => {
       role: 'admin'
     });
 
-  } catch (error) {
+    } catch (error) {
     console.error('Admin session verification error:', error);
 
     return res.status(500).json({
@@ -421,7 +441,7 @@ app.post('/api/account-otp/verify', async (req, res) => {
     const result = await db.runTransaction(async tx => {
       const snap = await tx.get(ref);
 
-      if (!snap.exists) {
+        if (!snap.exists) {
         return { status: 400, message: 'OTP expired. Please request a new OTP.' };
       }
 
@@ -578,7 +598,7 @@ app.post('/api/account-otp/verify', async (req, res) => {
       message: 'Phone number connected after OTP verification to your current Gmail.'
     });
 
-  } catch (error) {
+    } catch (error) {
     if (authEmailChanged && previousEmail && identityUid) {
       try {
         await auth.updateUser(identityUid, { email: previousEmail, emailVerified: false });
@@ -727,7 +747,6 @@ app.post('/api/action-otp/verify', async (req, res) => {
     if (result.status !== 200) {
       return res.status(result.status).json({ ok: false, message: result.message });
     }
-
     return res.json({
       ok: true,
       message: 'Gmail OTP verified successfully.'
@@ -878,7 +897,9 @@ app.post('/api/password-otp/verify', async (req, res) => {
     });
 
     if (result.status !== 200) {
-      return res.status(result.status).json({ ok: false, message: result.message });
+
+      
+        return res.status(result.status).json({ ok: false, message: result.message });
     }
 
     return res.json({ ok: true, resetToken });
@@ -1034,7 +1055,7 @@ app.post('/api/payments/deposits', async (req, res) => {
       });
     }
 
-    const profileSnap = await findProfileByUid(identity.uid, identity.authUser);
+      const profileSnap = await findProfileByUid(identity.uid, identity.authUser);
     if (!profileSnap) {
       return res.status(404).json({
         ok: false,
