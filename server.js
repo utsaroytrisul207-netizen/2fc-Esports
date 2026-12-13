@@ -61,6 +61,7 @@ if (!admin.apps.length) {
     throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.');
   }
   admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+  console.log('Main Firebase project (users + shared data):', serviceAccount.project_id);
 }
 
 const db = admin.firestore();
@@ -78,6 +79,7 @@ try {
       'adminAuth'
     );
     adminAuth = adminAuthApp.auth();
+    console.log('Admin Firebase project (admin login only):', adminServiceAccount.project_id);
   } else {
     console.error('❌ ADMIN_FIREBASE_SERVICE_ACCOUNT_JSON is missing. Admin login verification is disabled.');
   }
@@ -311,6 +313,67 @@ app.get('/api/admin/session', async (req, res) => {
       ok: false,
       message: 'Unable to verify Admin permission right now.'
     });
+  }
+});
+
+// ==========================================
+// ADMIN DATABASE TOKEN
+// Gives a verified Admin a Firebase token for the MAIN project's database.
+// The token carries admin:true so Firestore Rules can tell Admin apart from Users.
+// It uses a separate uid (admin_<uid>) so it can never match a normal user account.
+// ==========================================
+
+app.post('/api/admin/firestore-token', async (req, res) => {
+  try {
+    const header = String(req.headers.authorization || '');
+    const match = header.match(/^Bearer\s+(.+)$/i);
+
+    if (!match) {
+      return res.status(401).json({ ok: false, message: 'Please login again before verification.' });
+    }
+
+    if (!adminAuth) {
+      return res.status(500).json({ ok: false, message: 'Admin verification is not configured on the server.' });
+    }
+
+    let decoded;
+    try {
+      decoded = await adminAuth.verifyIdToken(match[1], true);
+    } catch {
+      return res.status(401).json({ ok: false, message: 'Login session expired. Please login again.' });
+    }
+
+    let role = null;
+
+    if (ADMIN_OWNER_UID && decoded.uid === ADMIN_OWNER_UID) {
+      role = 'owner';
+    } else {
+      const user = await adminAuth.getUser(decoded.uid);
+
+      if (!user.email || !user.emailVerified) {
+        return res.status(403).json({ ok: false, message: 'Please verify your Gmail before using Admin access.' });
+      }
+
+      const adminSnap = await db.collection('admins').doc(decoded.uid).get();
+      const adminData = adminSnap.exists ? (adminSnap.data() || {}) : null;
+
+      if (!adminData || adminData.role !== 'admin' || adminData.active !== true || adminData.status !== 'approved') {
+        return res.status(403).json({ ok: false, message: 'Admin access নেই অথবা account inactive.' });
+      }
+
+      role = 'admin';
+    }
+
+    const token = await auth.createCustomToken('admin_' + decoded.uid, {
+      admin: true,
+      adminRole: role,
+      adminUid: decoded.uid
+    });
+
+    return res.json({ ok: true, token, role, uid: decoded.uid });
+  } catch (error) {
+    console.error('Admin database token error:', error);
+    return res.status(500).json({ ok: false, message: 'Unable to create Admin database access right now.' });
   }
 });
 
