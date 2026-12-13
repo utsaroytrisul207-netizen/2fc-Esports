@@ -1,3 +1,4 @@
+```js
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -932,6 +933,172 @@ app.post('/api/password-otp/reset', async (req, res) => {
     return res.status(500).json({
       ok: false,
       message: 'Unable to change password right now.'
+    });
+  }
+});
+
+// ==========================================
+// DEPOSIT PAYMENT REQUESTS
+// ==========================================
+
+// The payment page reads users/{email}.transactions for its history.
+// A new request is stored as PENDING only; wallet balance is never changed.
+
+const DEPOSIT_METHODS = {
+  bkash: '01335982376',
+  nagad: '01621018516',
+  rocket: '018989159682',
+  binance: '892202741'
+};
+
+app.get('/api/payments/dollar-rate', async (req, res) => {
+  try {
+    const identity = await readBearerIdentity(req, res);
+    if (!identity) return;
+
+    const rateSnap = await db.collection('siteSettings')
+      .doc('withdrawalDollarRate')
+      .get();
+
+    const rate = rateSnap.exists
+      ? Number((rateSnap.data() || {}).rate) || 0
+      : 0;
+
+    return res.json({ ok: true, rate });
+  } catch (error) {
+    console.error('Dollar rate request error:', error);
+    return res.status(500).json({
+      ok: false,
+      message: 'Unable to load the current dollar rate.'
+    });
+  }
+});
+
+app.post('/api/payments/deposits', async (req, res) => {
+  try {
+    const identity = await readBearerIdentity(req, res);
+    if (!identity) return;
+
+    const amountBdt = Number(req.body?.amountBdt);
+    const method = String(req.body?.method || '').trim().toLowerCase();
+    const trxId = String(req.body?.trxId || '').trim();
+    const paymentNumber = String(req.body?.paymentNumber || '').trim();
+
+    if (!Number.isSafeInteger(amountBdt) || amountBdt <= 0) {
+      return res.status(400).json({
+        ok: false,
+        message: 'সঠিক Deposit Amount পাওয়া যায়নি।'
+      });
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(DEPOSIT_METHODS, method)) {
+      return res.status(400).json({
+        ok: false,
+        message: 'Invalid payment method.'
+      });
+    }
+
+    if (paymentNumber !== DEPOSIT_METHODS[method]) {
+      return res.status(400).json({
+        ok: false,
+        message: 'Payment number does not match the selected method.'
+      });
+    }
+
+    if (trxId.length < 6 || trxId.length > 160 || /\s/.test(trxId)) {
+      return res.status(400).json({
+        ok: false,
+        message: 'সঠিক Transaction ID দিন (স্পেস ছাড়া, কমপক্ষে ৬ অক্ষর)।'
+      });
+    }
+
+    const profileSnap = await findProfileByUid(identity.uid, identity.authUser);
+    if (!profileSnap) {
+      return res.status(404).json({
+        ok: false,
+        message: '2FC account profile was not found. Please contact support.'
+      });
+    }
+
+    const profileRef = profileSnap.ref;
+    const profileData = profileSnap.data() || {};
+    const accountEmail = normalizeEmail(identity.authUser.email || profileData.email || profileRef.id);
+
+    if (!validGmail(accountEmail)) {
+      return res.status(400).json({
+        ok: false,
+        message: 'A valid registered Gmail account is required.'
+      });
+    }
+
+    const orderNumber = '2FC-DP-' + Date.now().toString(36).toUpperCase()
+      + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+
+    const deposit = {
+      type: 'DEPOSIT',
+      category: 'DEPOSIT',
+      method,
+      amountBdt,
+      amount: amountBdt,
+      trxId,
+      orderNumber,
+      paymentNumber,
+      status: 'PENDING',
+      createdAt: new Date().toISOString(),
+      uid: identity.uid,
+      email: accountEmail
+    };
+
+    await db.runTransaction(async tx => {
+      const latestSnap = await tx.get(profileRef);
+      if (!latestSnap.exists) {
+        throw new Error('2FC account profile was not found.');
+      }
+
+      const latest = latestSnap.data() || {};
+      const existing = Array.isArray(latest.transactions) ? latest.transactions : [];
+
+      const duplicate = existing.some(item =>
+        String(item?.trxId || '').trim().toLowerCase() === trxId.toLowerCase()
+        && String(item?.method || '').trim().toLowerCase() === method
+      );
+
+      if (duplicate) {
+        const error = new Error('এই Transaction ID দিয়ে Payment Request আগেই জমা হয়েছে।');
+        error.code = 'DUPLICATE_DEPOSIT';
+        throw error;
+      }
+
+      tx.update(profileRef, {
+        transactions: admin.firestore.FieldValue.arrayUnion(deposit)
+      });
+    });
+
+    console.log('Deposit request submitted:', {
+      uid: identity.uid,
+      method,
+      orderNumber
+    });
+
+    return res.status(201).json({
+      ok: true,
+      message: 'Payment request submitted successfully.',
+      deposit: {
+        orderNumber,
+        status: 'PENDING',
+        amountBdt,
+        method
+      }
+    });
+  } catch (error) {
+    if (error.code === 'DUPLICATE_DEPOSIT') {
+      return res.status(409).json({ ok: false, message: error.message });
+    }
+
+    console.error('Deposit payment request error:', error);
+    return res.status(500).json({
+      ok: false,
+      message: 'Payment request could not be saved. Please try again.'
     });
   }
 });
