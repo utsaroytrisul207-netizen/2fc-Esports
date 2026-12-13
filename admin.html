@@ -28,7 +28,7 @@ const firebaseConfig = {
 };
 
 // Keep the existing Firebase project for all Admin Panel Firestore data.
-const app = initializeApp(firebaseConfig);
+const app = initializeApp(firebaseConfig, '2fc-admin-data');
 const db = getFirestore(app);
 
 // Use a separate Firebase project ONLY for Admin Panel sign-in/registration.
@@ -2559,11 +2559,12 @@ async function twofcResetPassword(){const password=document.getElementById('twof
 </script>
 <script id="twofc-admin-auth-controller" type="module">
 import { getApps, getApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, sendEmailVerification, sendPasswordResetEmail, updatePassword, EmailAuthProvider, reauthenticateWithCredential } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, sendEmailVerification, sendPasswordResetEmail, updatePassword, EmailAuthProvider, reauthenticateWithCredential, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
 const OWNER_EMAIL='utsaroytrisul207@gmail.com';
 const OWNER_UID='TLOW28leapNC5sXTYJcOTtvS1XD2';
 const TWOFcBackendBase='https://twofc-esports-backend.onrender.com';
 const auth=window.adminAuth || getAuth(getApp('2fc-admin-auth'));
+const dataAuth=getAuth(getApp('2fc-admin-data'));
 let twofcRole=null;
 let twofcProfile=null;
 let twofcFinishing=false;
@@ -2623,6 +2624,17 @@ async function twofcFinishAuth(user){
       msg('twofcAuthMessage','Backend identity verification failed.');
       await signOut(auth);return;
     }
+    msg('twofcAuthMessage','Database access তৈরি হচ্ছে...');
+    try{
+      const tokenResponse=await fetch(TWOFcBackendBase+'/api/admin/firestore-token',{method:'POST',headers:{Authorization:'Bearer '+idToken},cache:'no-store'});
+      const tokenData=await tokenResponse.json().catch(()=>({}));
+      if(!tokenResponse.ok||tokenData.ok!==true||!tokenData.token)throw new Error(tokenData.message||'Database access পাওয়া যায়নি।');
+      await signInWithCustomToken(dataAuth,tokenData.token);
+    }catch(tokenError){
+      msg('twofcAuthMessage',tokenError?.message||'Database access পাওয়া যায়নি।');
+      try{await signOut(dataAuth)}catch(_){}
+      await signOut(auth);return;
+    }
     twofcRole=data.role;
     twofcProfile={uid:user.uid,email:user.email,role:data.role,active:true};
     msg('twofcAuthMessage','Admin access approved. Opening Dashboard...');
@@ -2654,7 +2666,7 @@ onAuthStateChanged(auth,user=>{
     if(admin){admin.classList.add('hidden');admin.style.display='none'}
   }
 });
-window.twofcAdminLogout=async()=>{await signOut(auth);location.reload()}
+window.twofcAdminLogout=async()=>{try{await signOut(dataAuth)}catch(_){}await signOut(auth);location.reload()}
 window.twofcAdminForgot=async()=>{const email=norm(document.getElementById('twofcAdminLoginEmail').value);if(!email)return msg('twofcAuthMessage','আগে Gmail লিখুন।');try{await sendPasswordResetEmail(auth,email);msg('twofcAuthMessage','Password reset email পাঠানো হয়েছে। Gmail inbox/spam check করুন।')}catch(e){msg('twofcAuthMessage',e.code==='auth/user-not-found'?'এই Gmail দিয়ে Admin account পাওয়া যায়নি.':friendlyAuthError(e))}}
 window.twofcOpenPasswordModal=()=>{document.getElementById('twofcPasswordModal').classList.remove('hidden');document.getElementById('twofcPasswordMessage').textContent='';['twofcCurrentPassword','twofcNewPassword','twofcConfirmNewPassword'].forEach(id=>document.getElementById(id).value='')}
 window.twofcClosePasswordModal=()=>document.getElementById('twofcPasswordModal').classList.add('hidden')
@@ -2984,7 +2996,7 @@ import {getApps,getApp} from 'https://www.gstatic.com/firebasejs/10.8.0/firebase
 import {getFirestore,doc,getDoc,setDoc} from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js';
 import {getAuth} from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js';
 (()=>{
- const db=getFirestore(getApp());const auth=getAuth(getApp('2fc-admin-auth'));
+ const db=getFirestore(getApp('2fc-admin-data'));const auth=getAuth(getApp('2fc-admin-auth'));
  const $=id=>document.getElementById(id);
  const status=(text,ok=false)=>{const el=$('twofcForceUpdateAdminStatus');if(el){el.textContent=text;el.className='text-[11px] min-h-5 '+(ok?'text-emerald-300':'text-rose-300')}};
  const versionOk=v=>/^\d+(\.\d+){0,5}$/.test(String(v||'').trim());
