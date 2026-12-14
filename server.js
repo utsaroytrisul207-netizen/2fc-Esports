@@ -832,11 +832,196 @@ app.post('/api/action-otp/verify', async (req, res) => {
 });
 
 // ==========================================
+// ACCOUNT ACTIVATION (REGISTRATION) OTP
+// A new account is "pending" until the code sent to its Gmail is entered.
+// Accounts without an accountStatus field (all older accounts) count as active.
+// ==========================================
+
+function registrationOtpRef(email) {
+  return db.collection('registrationOtps').doc(hash(normalizeEmail(email)));
+}
+
+async function sendRegistrationOtpEmail(email, otp) {
+  await sendEmail({
+    to: email,
+    subject: '2FC E-SPORTS — Account Activation OTP',
+    text: `Your 2FC E-SPORTS account activation OTP is ${otp}.\n\nThis OTP is valid for 60 seconds. After 5 wrong attempts, the OTP becomes invalid.\n\nIf you did not create this account, ignore this email.`,
+    html: `<div style="font-family:Arial,sans-serif;line-height:1.5"><h2>2FC E-SPORTS — Activate Your Account</h2><p>Your 6-digit OTP is:</p><div style="font-size:32px;font-weight:800;letter-spacing:8px">${otp}</div><p>This OTP is valid for <b>60 seconds</b>.</p><p>After 5 wrong attempts, the current OTP becomes invalid.</p><p>If you did not create this account, ignore this email.</p></div>`
+  });
+}
+
+async function readAccountForActivation(req, res) {
+  const identity = await readBearerIdentity(req, res);
+  if (!identity) return null;
+
+  const profileSnap = await findProfileByUid(identity.uid, identity.authUser);
+
+  if (!profileSnap) {
+    res.status(404).json({ ok: false, message: '2FC account profile was not found for this login.' });
+    return null;
+  }
+
+  const data = profileSnap.data() || {};
+  const email = normalizeEmail(identity.authUser?.email || data.email || profileSnap.id);
+
+  if (!validGmail(email)) {
+    res.status(400).json({ ok: false, message: 'The registered Gmail is missing or invalid.' });
+    return null;
+  }
+
+  return { identity, profileSnap, data, email };
+}
+
+app.post('/api/register-otp/request', async (req, res) => {
+  try {
+    const account = await readAccountForActivation(req, res);
+    if (!account) return;
+
+    if (account.data.accountStatus !== 'pending') {
+      return res.status(400).json({ ok: false, message: 'This account is already activated.' });
+    }
+
+    const ref = registrationOtpRef(account.email);
+    const previous = await ref.get();
+    const previousData = previous.exists ? previous.data() : {};
+
+    if (previousData.lastSentAt && now() - Number(previousData.lastSentAt) < RESEND_COOLDOWN_MS) {
+      const wait = Math.ceil((RESEND_COOLDOWN_MS - (now() - Number(previousData.lastSentAt))) / 1000);
+      return res.status(429).json({ ok: false, message: `Please wait ${wait} seconds before requesting another OTP.` });
+    }
+
+    const otp = randomOtp();
+
+    await ref.set({
+      uid: account.identity.uid,
+      email: account.email,
+      otpHash: hash(otp),
+      otpExpiresAt: now() + OTP_TTL_MS,
+      lastSentAt: now(),
+      attempts: 0,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    try {
+      await sendRegistrationOtpEmail(account.email, otp);
+    } catch (mailError) {
+      await ref.delete().catch(() => {});
+      console.error('Activation OTP email delivery error:', mailError);
+      return res.status(502).json({
+        ok: false,
+        message: 'OTP email could not be sent. Please try again.'
+      });
+    }
+
+    return res.json({ ok: true, message: 'Activation OTP sent to your Gmail.' });
+  } catch (error) {
+    console.error('Activation OTP request error:', error);
+    return res.status(500).json({ ok: false, message: 'Unable to send OTP right now.' });
+  }
+});
+
+app.post('/api/register-otp/verify', async (req, res) => {
+  try {
+    const account = await readAccountForActivation(req, res);
+    if (!account) return;
+
+    const otp = String(req.body?.otp || '').trim();
+
+    if (!/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ ok: false, message: 'Enter the 6-digit OTP.' });
+    }
+
+    if (account.data.accountStatus !== 'pending') {
+      return res.status(400).json({ ok: false, message: 'This account is already activated.' });
+    }
+
+    const ref = registrationOtpRef(account.email);
+
+    const result = await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+
+      if (!snap.exists) {
+        return { status: 400, message: 'OTP expired. Please request a new OTP.' };
+      }
+
+      const record = snap.data() || {};
+
+      if (
+        record.email !== account.email ||
+        record.uid !== account.identity.uid ||
+        Number(record.otpExpiresAt || 0) <= now() ||
+        !record.otpHash
+      ) {
+        tx.delete(ref);
+        return { status: 400, message: 'OTP expired. Please request a new OTP.' };
+      }
+
+      if (Number(record.attempts || 0) >= MAX_OTP_ATTEMPTS) {
+        tx.delete(ref);
+        return { status: 429, message: 'Too many wrong attempts. Please request a new OTP.' };
+      }
+
+      if (hash(otp) !== record.otpHash) {
+        const attempts = Number(record.attempts || 0) + 1;
+
+        if (attempts >= MAX_OTP_ATTEMPTS) {
+          tx.delete(ref);
+          return { status: 429, message: 'Too many wrong attempts. Please request a new OTP.' };
+        }
+
+        tx.update(ref, { attempts });
+        return { status: 400, message: `Wrong OTP. ${MAX_OTP_ATTEMPTS - attempts} attempts remaining.` };
+      }
+
+      tx.delete(ref);
+      tx.update(account.profileSnap.ref, {
+        accountStatus: 'active',
+        activatedAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+
+      return { status: 200 };
+    });
+
+    if (result.status !== 200) {
+      return res.status(result.status).json({ ok: false, message: result.message });
+    }
+
+    await auth.updateUser(account.identity.uid, { emailVerified: true }).catch(error => {
+      console.error('Could not mark Auth email as verified:', error.message);
+    });
+
+    return res.json({ ok: true, message: 'Account activated successfully.' });
+  } catch (error) {
+    console.error('Activation OTP verify error:', error);
+    return res.status(500).json({ ok: false, message: 'Unable to verify OTP right now.' });
+  }
+});
+
+// ==========================================
 // PASSWORD RESET OTP
 // ==========================================
 
 function passwordResetRef(email) {
   return db.collection('passwordResetOtps').doc(hash(normalizeEmail(email)));
+}
+
+// Password reset is allowed only for an ACTIVATED account that has a real profile.
+// Returns null when allowed, or { status, message } when not allowed.
+async function checkResetAllowed(user) {
+  const profileSnap = await findProfileByUid(user.uid, user);
+
+  if (!profileSnap) {
+    return { status: 404, message: 'No registered 2FC account was found for this Gmail.' };
+  }
+
+  if ((profileSnap.data() || {}).accountStatus === 'pending') {
+    return {
+      status: 403,
+      message: 'This account is not activated yet. Please activate it with the code sent to your Gmail first.'
+    };
+  }
+
+  return null;
 }
 
 app.post('/api/password-otp/request', async (req, res) => {
@@ -859,6 +1044,11 @@ app.post('/api/password-otp/request', async (req, res) => {
         });
       }
       throw error;
+    }
+
+    const notAllowed = await checkResetAllowed(user);
+    if (notAllowed) {
+      return res.status(notAllowed.status).json({ ok: false, message: notAllowed.message });
     }
 
     const ref = passwordResetRef(email);
@@ -1016,6 +1206,12 @@ app.post('/api/password-otp/reset', async (req, res) => {
     }
 
     const user = await auth.getUserByEmail(email);
+
+    const notAllowed = await checkResetAllowed(user);
+    if (notAllowed) {
+      return res.status(notAllowed.status).json({ ok: false, message: notAllowed.message });
+    }
+
     await auth.updateUser(user.uid, { password: newPassword });
 
     await db.collection('passwordChangeEvents').add({
