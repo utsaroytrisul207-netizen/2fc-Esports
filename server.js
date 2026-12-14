@@ -378,6 +378,79 @@ app.post('/api/admin/firestore-token', async (req, res) => {
 });
 
 // ==========================================
+// ADMIN PASSWORD RESET LINK
+// Sent through the server's own mail system (same one used for OTP),
+// only to the Owner or an approved, active Admin.
+// The answer is always the same, so nobody can discover which Gmail is an Admin.
+// ==========================================
+
+app.post('/api/admin/password-reset/request', async (req, res) => {
+  const okMessage = 'যদি এটি অনুমোদিত Admin Gmail হয়, তাহলে Password reset link পাঠানো হয়েছে। Inbox ও Spam দেখুন।';
+
+  try {
+    const email = normalizeEmail(req.body?.email);
+
+    if (!validGmail(email)) {
+      return res.status(400).json({ ok: false, message: 'সঠিক Gmail লিখুন।' });
+    }
+
+    if (!adminAuth) {
+      return res.status(500).json({ ok: false, message: 'Admin verification is not configured on the server.' });
+    }
+
+    const ref = db.collection('adminResetRequests').doc(hash(email));
+    const previous = await ref.get();
+    const lastSentAt = previous.exists ? Number((previous.data() || {}).lastSentAt || 0) : 0;
+
+    if (lastSentAt && now() - lastSentAt < RESEND_COOLDOWN_MS) {
+      const wait = Math.ceil((RESEND_COOLDOWN_MS - (now() - lastSentAt)) / 1000);
+      return res.status(429).json({ ok: false, message: `আর ${wait} সেকেন্ড পরে আবার চেষ্টা করুন।` });
+    }
+
+    await ref.set({ lastSentAt: now() });
+
+    let user = null;
+    try {
+      user = await adminAuth.getUserByEmail(email);
+    } catch (error) {
+      if (error.code !== 'auth/user-not-found') throw error;
+    }
+
+    if (!user) return res.json({ ok: true, message: okMessage });
+
+    let allowed = !!ADMIN_OWNER_UID && user.uid === ADMIN_OWNER_UID;
+
+    if (!allowed) {
+      const snap = await db.collection('admins').doc(user.uid).get();
+      const d = snap.exists ? (snap.data() || {}) : null;
+      allowed = !!d && d.role === 'admin' && d.active === true && d.status === 'approved';
+    }
+
+    if (!allowed) return res.json({ ok: true, message: okMessage });
+
+    const link = await adminAuth.generatePasswordResetLink(email);
+
+    try {
+      await sendEmail({
+        to: email,
+        subject: '2FC E-SPORTS — Admin Password Reset',
+        text: `Admin password reset link:\n\n${link}\n\nIf you did not request this, ignore this email.`,
+        html: `<div style="font-family:Arial,sans-serif;line-height:1.6"><h2>2FC E-SPORTS — Admin Password Reset</h2><p>Click the button below to choose a new password.</p><p><a href="${link}" style="display:inline-block;background:#f5b301;color:#111;font-weight:800;padding:12px 22px;border-radius:10px;text-decoration:none">Reset Password</a></p><p style="font-size:12px;color:#666">If the button does not work, copy this link into your browser:<br>${link}</p><p style="font-size:12px;color:#666">If you did not request this, ignore this email.</p></div>`
+      });
+    } catch (mailError) {
+      await ref.delete().catch(() => {});
+      console.error('Admin reset email delivery error:', mailError);
+      return res.status(502).json({ ok: false, message: 'Email পাঠানো যায়নি। একটু পরে আবার চেষ্টা করুন।' });
+    }
+
+    return res.json({ ok: true, message: okMessage });
+  } catch (error) {
+    console.error('Admin password reset error:', error);
+    return res.status(500).json({ ok: false, message: 'এখন Reset link পাঠানো যাচ্ছে না। একটু পরে চেষ্টা করুন।' });
+  }
+});
+
+// ==========================================
 // HEALTH CHECK
 // ==========================================
 
