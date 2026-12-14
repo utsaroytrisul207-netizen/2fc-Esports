@@ -1452,6 +1452,21 @@ app.post('/api/payments/deposits', async (req, res) => {
       tx.update(profileRef, {
         transactions: admin.firestore.FieldValue.arrayUnion(deposit)
       });
+
+      // The Admin Panel and the user's Deposit History both read this collection.
+      tx.set(db.collection('deposits').doc(orderNumber), {
+        userEmail: accountEmail,
+        userName: String(profileData.name || ''),
+        uid: identity.uid,
+        method,
+        amount: amountBdt,
+        amountBdt,
+        trxId,
+        orderNumber,
+        paymentNumber,
+        status: 'PENDING',
+        createdAt: deposit.createdAt
+      });
     });
 
     console.log('Deposit request submitted:', {
@@ -1481,6 +1496,230 @@ app.post('/api/payments/deposits', async (req, res) => {
       ok: false,
       message: 'Payment request could not be saved. Please try again.'
     });
+  }
+});
+
+// ==========================================
+// ADMIN: DEPOSIT CONFIRMATION (approve / reject / sync)
+// ==========================================
+
+// Verifies the Admin Panel login and returns { uid, role }, or answers the request and returns null.
+async function requireAdminActor(req, res) {
+  const header = String(req.headers.authorization || '');
+  const match = header.match(/^Bearer\s+(.+)$/i);
+
+  if (!match) {
+    res.status(401).json({ ok: false, message: 'Please login again.' });
+    return null;
+  }
+
+  if (!adminAuth) {
+    res.status(500).json({ ok: false, message: 'Admin verification is not configured on the server.' });
+    return null;
+  }
+
+  let decoded;
+  try {
+    decoded = await adminAuth.verifyIdToken(match[1], true);
+  } catch {
+    res.status(401).json({ ok: false, message: 'Login session expired. Please login again.' });
+    return null;
+  }
+
+  if (ADMIN_OWNER_UID && decoded.uid === ADMIN_OWNER_UID) {
+    return { uid: decoded.uid, role: 'owner' };
+  }
+
+  const adminUser = await adminAuth.getUser(decoded.uid);
+
+  if (!adminUser.email || !adminUser.emailVerified) {
+    res.status(403).json({ ok: false, message: 'Please verify your Gmail before using Admin access.' });
+    return null;
+  }
+
+  const adminSnap = await db.collection('admins').doc(decoded.uid).get();
+  const adminData = adminSnap.exists ? (adminSnap.data() || {}) : null;
+
+  if (!adminData || adminData.role !== 'admin' || adminData.active !== true || adminData.status !== 'approved') {
+    res.status(403).json({ ok: false, message: 'Admin access নেই অথবা account inactive.' });
+    return null;
+  }
+
+  return { uid: decoded.uid, role: 'admin' };
+}
+
+function isSameDepositTxn(txn, deposit, id) {
+  if (!txn || String(txn.type || '').toUpperCase() !== 'DEPOSIT') return false;
+
+  const order = String(deposit.orderNumber || id);
+
+  if (txn.orderNumber) return String(txn.orderNumber) === order;
+
+  return String(txn.trxId || '').toLowerCase() === String(deposit.trxId || '').toLowerCase()
+    && String(txn.method || '').toLowerCase() === String(deposit.method || '').toLowerCase();
+}
+
+async function decideDeposit(req, res, approve) {
+  try {
+    const actor = await requireAdminActor(req, res);
+    if (!actor) return;
+
+    const id = String(req.params.id || '').trim();
+    const reason = String(req.body?.reason || '').trim().slice(0, 300);
+
+    if (!id) {
+      return res.status(400).json({ ok: false, message: 'Invalid deposit request.' });
+    }
+
+    const depositRef = db.collection('deposits').doc(id);
+
+    const result = await db.runTransaction(async tx => {
+      const depositSnap = await tx.get(depositRef);
+
+      if (!depositSnap.exists) {
+        return { status: 404, message: 'Deposit request পাওয়া যায়নি।' };
+      }
+
+      const deposit = depositSnap.data() || {};
+
+      if (String(deposit.status || 'PENDING').toUpperCase() !== 'PENDING') {
+        return { status: 409, message: 'এই Request আগেই process করা হয়েছে।' };
+      }
+
+      const email = normalizeEmail(deposit.userEmail || deposit.email);
+      const userRef = db.collection('users').doc(email);
+      const userSnap = await tx.get(userRef);
+
+      if (!email || !userSnap.exists) {
+        return { status: 404, message: 'User পাওয়া যায়নি।' };
+      }
+
+      const amount = Number(deposit.amountBdt ?? deposit.amount ?? 0);
+
+      if (approve && !(amount > 0)) {
+        return { status: 400, message: 'Deposit amount সঠিক নয়।' };
+      }
+
+      const user = userSnap.data() || {};
+      const nowIso = new Date().toISOString();
+      const list = Array.isArray(user.transactions) ? user.transactions : [];
+
+      const transactions = list.map(txn => {
+        if (!isSameDepositTxn(txn, deposit, id)) return txn;
+
+        return approve
+          ? { ...txn, status: 'COMPLETED', approvedAt: nowIso, ...(reason ? { approvalReason: reason } : {}) }
+          : { ...txn, status: 'REJECTED', rejectedAt: nowIso, ...(reason ? { rejectionReason: reason } : {}) };
+      });
+
+      if (approve) {
+        tx.update(userRef, {
+          balance: admin.firestore.FieldValue.increment(amount),
+          transactions
+        });
+
+        tx.update(depositRef, {
+          status: 'APPROVED',
+          approvedAt: nowIso,
+          approvedBy: actor.uid,
+          ...(reason ? { approvalReason: reason } : {})
+        });
+      } else {
+        tx.update(userRef, { transactions });
+
+        tx.update(depositRef, {
+          status: 'REJECTED',
+          rejectedAt: nowIso,
+          rejectedBy: actor.uid,
+          ...(reason ? { rejectionReason: reason } : {})
+        });
+      }
+
+      return { status: 200, amount };
+    });
+
+    if (result.status !== 200) {
+      return res.status(result.status).json({ ok: false, message: result.message });
+    }
+
+    return res.json({ ok: true, creditedAmountBdt: approve ? result.amount : 0 });
+  } catch (error) {
+    console.error('Deposit decision error:', error);
+    return res.status(500).json({ ok: false, message: 'Deposit update করা যায়নি। আবার চেষ্টা করুন।' });
+  }
+}
+
+app.post('/api/admin/deposits/:id/approve', (req, res) => decideDeposit(req, res, true));
+app.post('/api/admin/deposits/:id/reject', (req, res) => decideDeposit(req, res, false));
+
+// Copies older pending deposit requests (saved only inside a user's profile)
+// into the "deposits" collection so they appear in the Admin Panel.
+app.post('/api/admin/deposits/sync', async (req, res) => {
+  try {
+    const actor = await requireAdminActor(req, res);
+    if (!actor) return;
+
+    const usersSnap = await db.collection('users').get();
+    const items = [];
+
+    usersSnap.forEach(userDoc => {
+      const user = userDoc.data() || {};
+      const list = Array.isArray(user.transactions) ? user.transactions : [];
+
+      list.forEach(txn => {
+        if (
+          txn &&
+          String(txn.type || '').toUpperCase() === 'DEPOSIT' &&
+          String(txn.status || '').toUpperCase() === 'PENDING' &&
+          txn.orderNumber
+        ) {
+          items.push({ email: normalizeEmail(user.email || userDoc.id), name: String(user.name || ''), txn });
+        }
+      });
+    });
+
+    let created = 0;
+
+    for (let i = 0; i < items.length; i += 200) {
+      const chunk = items.slice(i, i + 200);
+      const refs = chunk.map(item => db.collection('deposits').doc(String(item.txn.orderNumber)));
+      const existing = await db.getAll(...refs);
+      const batch = db.batch();
+      let writes = 0;
+
+      existing.forEach((snap, index) => {
+        if (snap.exists) return;
+
+        const { email, name, txn } = chunk[index];
+        const amountBdt = Number(txn.amountBdt ?? txn.amount ?? 0);
+
+        batch.set(refs[index], {
+          userEmail: email,
+          userName: name,
+          uid: String(txn.uid || ''),
+          method: String(txn.method || ''),
+          amount: amountBdt,
+          amountBdt,
+          trxId: String(txn.trxId || ''),
+          orderNumber: String(txn.orderNumber),
+          paymentNumber: String(txn.paymentNumber || ''),
+          status: 'PENDING',
+          createdAt: String(txn.createdAt || new Date().toISOString())
+        });
+
+        writes += 1;
+      });
+
+      if (writes) {
+        await batch.commit();
+        created += writes;
+      }
+    }
+
+    return res.json({ ok: true, created });
+  } catch (error) {
+    console.error('Deposit sync error:', error);
+    return res.status(500).json({ ok: false, message: 'Deposit sync করা যায়নি।' });
   }
 });
 
