@@ -33,10 +33,7 @@
 
 window.TWOFC_SONGS = [
 
-  /* ↓↓ নিচের উদাহরণগুলোর শুরু থেকে // সরিয়ে নিজের গান বসান ↓↓ */
+   { title: "anyone", src: "songs/mumma_song.mp3" }, 
 
-  // { title: "প্রথম গান",     src: "songs/gan1.mp3" },
-  // { title: "দ্বিতীয় গান",   src: "songs/gan2.mp3" },
-  // { title: "ইউটিউব গান",    src: "https://www.youtube.com/watch?v=XXXXXXXXXXX" },
 
 ];
